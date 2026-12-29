@@ -37,6 +37,9 @@
         "sources": {
           "revad": {
             "ref": "ocm-token-client-id-claim"
+          },
+          "revad_plugins": {
+            "ref": "v0.0.46"
           }
         },
         "platforms": {
@@ -64,6 +67,9 @@
         "sources": {
           "revad": {
             "ref": "remove-sciencemesh-open-in-app"
+          },
+          "revad_plugins": {
+            "ref": "v0.0.46"
           }
         },
         "platforms": {
