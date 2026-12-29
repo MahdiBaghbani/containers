@@ -38,7 +38,7 @@
         },
         "external_images": {
           "go": {
-            "tag": "1.26-alpine"
+            "tag": "1.27-alpine"
           }
         },
         "sources": {
