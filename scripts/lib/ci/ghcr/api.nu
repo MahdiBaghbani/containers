@@ -42,7 +42,7 @@ def gh-api-get [path: string, debug: bool] {
     try {
         let cmd = (^gh api $path | complete)
         if $cmd.exit_code == 0 {
-            {ok: true, status: 200, body: ($cmd.stdout | from json), error: ""}
+            {ok: true, status: 200, body: ($cmd.stdout | from json --strict), error: ""}
         } else {
             let stderr = (try { $cmd.stderr } catch { "" })
             let status = (
@@ -59,50 +59,47 @@ def gh-api-get [path: string, debug: bool] {
 }
 
 # Internal: fetch all pages from a paginated GHCR list endpoint.
-# Loops page=1.. with per_page=100 until the response is empty.
-# Safety cap: stops after 50 pages (~5000 versions) and prints a warning.
+# A full last page at the cap could hide a tagged parent. Never return a partial list.
 # Returns {ok, status, body, error} where body is the full concatenated list.
 def gh-api-get-paginated [base_path: string, debug: bool] {
     let max_pages = 50
     mut all_items = []
     mut page = 1
-    mut had_error = false
-    mut error_result = {ok: false, status: 0, body: null, error: ""}
 
-    loop {
-        if $page > $max_pages {
-            print --stderr $"WARNING: GHCR listing capped at ($max_pages) pages for ($base_path); some versions may be missing"
-            break
-        }
-
+    while $page <= $max_pages {
         let path = $"($base_path)/versions?per_page=100&page=($page)"
         let r = (gh-api-get $path $debug)
 
         if not $r.ok {
-            $error_result = $r
-            $had_error = true
-            break
+            # Only a first-page 404 can mean the package belongs to a user.
+            if $page > 1 and $r.status == 404 { return ($r | update status 0) }
+            return $r
         }
 
-        let items = ($r.body | default [])
-        if ($items | is-empty) {
-            break
+        let items = $r.body
+        if ($items | describe -d | get type) != "list" or ($items | length) > 100 {
+            return {ok: false, status: 0, body: null, error: $"Invalid GHCR version page ($page)"}
         }
 
         $all_items = ($all_items | append $items)
 
         if ($items | length) < 100 {
-            break
+            return {ok: true, status: 200, body: $all_items, error: ""}
         }
 
         $page = $page + 1
     }
 
-    if $had_error {
-        $error_result
-    } else {
-        {ok: true, status: 200, body: $all_items, error: ""}
+    {ok: false, status: 0, body: null, error: $"Incomplete GHCR listing at ($max_pages) pages"}
+}
+
+export def inspect-manifest [image: string, digest: string] {
+    let ref = $"($image)@($digest)"
+    let result = (^docker buildx imagetools inspect --raw $ref | complete)
+    if $result.exit_code != 0 {
+        error make {msg: $"Cannot inspect ($ref): ($result.stderr | str trim)"}
     }
+    $result.stdout | from json --strict
 }
 
 # List all GHCR package versions for a service, paginating until exhausted.

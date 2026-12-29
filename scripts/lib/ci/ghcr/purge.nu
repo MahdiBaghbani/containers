@@ -18,7 +18,7 @@
 # Core purge logic: decide which GHCR package versions to delete and execute.
 # Delete unit is the package version ID (not the tag).
 # A version is KEPT if ANY of its tags intersects the SSOT desired tag set.
-# Untagged versions (tags=[]) are always candidates for deletion (Layer 1).
+# Exclude children of tagged indexes before applying tag policy and limits.
 #
 # Empty-SSOT policy (default):
 #   When desired_tags is empty and force=false, only untagged versions are
@@ -31,7 +31,74 @@
 #   and dry_run=false.
 
 use ./ssot-tags.nu [compute-desired-tags-for-service]
-use ./api.nu [list-package-versions delete-package-version]
+use ./api.nu [list-package-versions delete-package-version inspect-manifest]
+
+const digest_pattern = '^sha256:[0-9a-f]{64}$'
+const index_types = ["application/vnd.oci.image.index.v1+json" "application/vnd.docker.distribution.manifest.list.v2+json"]
+const image_types = ["application/vnd.oci.image.manifest.v1+json" "application/vnd.docker.distribution.manifest.v2+json"]
+
+# A stale tagged index can survive a budget cap or a failed delete. Walk every
+# tagged root, following nested indexes and protecting all platforms and attestations.
+def referenced-digests [versions: list, wipe: bool, inspect?: closure] {
+    mut pending = []
+    for v in $versions {
+        # Nu projects nested fields through an empty list to another empty list.
+        if (($v.metadata | describe -d | get type) != "record"
+            or ($v.metadata.container | describe -d | get type) != "record") {
+            error make {msg: "Invalid GHCR version metadata"}
+        }
+        let tags = $v.metadata.container.tags
+        if (($v.id | describe) != "int" or $v.id <= 0 or $v.name !~ $digest_pattern
+            or ($tags | describe -d | get type) != "list"
+            or ($tags | any {|t| ($t | describe) != "string" or ($t | str trim | is-empty)})) {
+            error make {msg: "Invalid GHCR version metadata"}
+        }
+        if ($tags | is-not-empty) {
+            $pending = ($pending | append {digest: $v.name})
+        }
+    }
+    if ($versions | get id | uniq | length) != ($versions | length) {
+        error make {msg: "Duplicate GHCR version IDs"}
+    }
+    if $wipe { return [] }
+
+    mut protected = []
+    mut indexes = []
+    while ($pending | is-not-empty) {
+        let next = ($pending | last)
+        $pending = ($pending | drop 1)
+        if $next.digest in $indexes { continue }
+
+        let manifest = (do $inspect $next.digest)
+        if $manifest.schemaVersion != 2 {
+            error make {msg: $"Unknown manifest schema for ($next.digest)"}
+        }
+        if $manifest.mediaType in $image_types {
+            if ($next.mediaType? != null or "manifests" in $manifest
+                or $manifest.config.digest !~ $digest_pattern or ($manifest.layers | describe -d | get type) != "list") {
+                error make {msg: $"Invalid image manifest for ($next.digest)"}
+            }
+            continue
+        }
+        if (not ($manifest.mediaType in $index_types)
+            or ($manifest.manifests | describe -d | get type) != "list" or ($manifest.manifests | is-empty)) {
+            error make {msg: $"Unknown or incomplete index for ($next.digest)"}
+        }
+        $indexes = ($indexes | append $next.digest)
+        for child in $manifest.manifests {
+            if $child.digest !~ $digest_pattern {
+                error make {msg: $"Invalid child digest in ($next.digest)"}
+            }
+            $protected = ($protected | append $child.digest)
+            if $child.mediaType in $index_types {
+                $pending = ($pending | append $child)
+            } else if not ($child.mediaType in $image_types) {
+                error make {msg: $"Unknown child media type in ($next.digest)"}
+            }
+        }
+    }
+    $protected
+}
 
 # Decide which versions are candidates for deletion.
 # all_versions: raw list from GHCR API (each item has .id, .metadata.container.tags,
@@ -45,16 +112,13 @@ export def decide-versions-to-delete [
     desired_tags: list<string>
 ] {
     $all_versions | each {|v|
-        let vid = (try { $v.id } catch { null })
-        let vtags = (try { $v.metadata.container.tags } catch { [] })
+        let vid = $v.id
+        let vtags = $v.metadata.container.tags
         let ts_updated = ($v.updated_at? | default "")
         let ts_created = ($v.created_at? | default "")
         let ts = (if ($ts_updated | str length) > 0 { $ts_updated } else { $ts_created })
 
-        if $vid == null { return null }
-
         if ($vtags | is-empty) {
-            # Layer 1: untagged versions are always stale
             {id: $vid, tags: [], ts: $ts, reason: "untagged"}
         } else {
             let keep = ($vtags | any {|t| $t in $desired_tags})
@@ -73,8 +137,7 @@ export def sort-delete-candidates []: list -> list {
     $in | sort-by ts id
 }
 
-# Pure decision helper: apply deletion policy and return a sorted, budget-capped
-# candidate list.  This is the testable, API-free core of purge-service.
+# Apply tag policy and budget to versions after excluding referenced digests.
 #
 # Policy matrix:
 #   desired_tags non-empty, any force -> keep versions that intersect desired
@@ -140,6 +203,7 @@ export def empty-purge-result [] {
 #   same shape: {ok, base_path, versions, not_found, permission_denied, error}).
 # delete_fn: closure {|base_path, version_id| -> {ok: bool, error: string}} used
 #   to perform a single live deletion.  Tests inject a pure closure here.
+# inspect: reads a raw manifest by digest for each tagged root and nested index.
 #
 # Failure policy:
 #   - non-permission list failures fail the service result (ok=false).
@@ -163,6 +227,7 @@ export def purge-service-core [
     force: bool
     partial_success: bool
     delete_fn: closure
+    --inspect: closure
 ] {
     if not $list_result.ok {
         if $list_result.permission_denied {
@@ -185,9 +250,15 @@ export def purge-service-core [
         print --stderr $"DEBUG: ($service): found ($all_versions | length) total versions"
     }
 
-    # Plan deletions using policy-aware helper (sorts oldest-first, applies
-    # budget cap, enforces empty-SSOT policy or force).
-    let to_delete = (plan-deletions $all_versions $desired_tags $budget_remaining $force)
+    let to_delete = try {
+        let wipe = $force and ($desired_tags | is-empty)
+        let protected = (referenced-digests $all_versions $wipe $inspect)
+        let eligible = ($all_versions | where {|v| not ($v.name in $protected)})
+        plan-deletions $eligible $desired_tags $budget_remaining $force
+    } catch {|err|
+        print --stderr $"ERROR: ($service): cannot plan safe deletions: ($err.msg)"
+        return (empty-purge-result | merge {ok: false, error: $err.msg})
+    }
     let planned = ($to_delete | length)
 
     if ($to_delete | is-empty) {
@@ -302,6 +373,7 @@ export def purge-service [
     # Step 3-4: Delegate planning + execution to the injectable core, passing a
     # real delete closure bound to the live API.
     let delete_fn = {|base_path, version_id| delete-package-version $base_path $version_id $debug }
+    let image = ($"ghcr.io/($owner)/($repo)/($service)" | str lowercase)
     (purge-service-core
         $service
         $list_result
@@ -311,5 +383,6 @@ export def purge-service [
         $debug
         $force
         $partial_success
-        $delete_fn)
+        $delete_fn
+        --inspect {|digest| inspect-manifest $image $digest })
 }

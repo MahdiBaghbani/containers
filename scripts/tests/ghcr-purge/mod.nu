@@ -45,6 +45,7 @@ use ./ssot.nu [
     test-ssot-sorted-unique test-ssot-tracked-only-isolation
 ]
 use ./core.nu [
+    test-core-index-children test-core-incomplete-index
     test-core-live-delete-success test-core-live-delete-fail-strict test-core-live-delete-fail-partial
     test-core-dry-run test-core-strict-stop-first-failure test-core-partial-continues-after-failure
     test-core-permission-denied test-core-list-fail
@@ -94,6 +95,8 @@ def main [--verbose] {
         (test-ssot-sorted-unique $verbose_flag)
         (test-ssot-tracked-only-isolation $verbose_flag)
         (test-core-live-delete-success $verbose_flag)
+        (test-core-index-children $verbose_flag)
+        (test-core-incomplete-index $verbose_flag)
         (test-core-live-delete-fail-strict $verbose_flag)
         (test-core-live-delete-fail-partial $verbose_flag)
         (test-core-dry-run $verbose_flag)

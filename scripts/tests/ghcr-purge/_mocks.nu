@@ -30,7 +30,7 @@ export def mock-version [
 ] {
     mut record = {
         id: $id
-        name: $"sha256:abc($id)"
+        name: $"sha256:($id | into string | hash sha256)"
         metadata: {
             package_type: "container"
             container: {
