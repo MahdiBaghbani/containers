@@ -119,6 +119,9 @@ FROM ${COMMON_TOOLS_IMAGE} AS compress
 
 RUN mkdir -p /tmp/binaries
 
+# Unpack Nu once so each health check avoids UPX startup overhead.
+RUN upx -d /usr/local/bin/nu
+
 COPY --from=build /revad-git/cmd/revad/revad /tmp/binaries/revad
 
 ARG PACK_WITH_UPX="true"
