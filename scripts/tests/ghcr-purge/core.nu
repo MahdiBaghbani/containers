@@ -23,6 +23,44 @@ use ../../lib/ci/ghcr/purge.nu [purge-service-core]
 use ../lib.nu [run-test]
 use ./_mocks.nu [mock-version mock-list-ok delete-fn-ok delete-fn-fail-id]
 
+export def test-core-index-children [verbose: bool] {
+    run-test "core: protect tagged and stale index children before spending the budget" {
+        let versions = [
+            (mock-version 1 []) (mock-version 2 []) (mock-version 3 []) (mock-version 4 [])
+            (mock-version 5 []) (mock-version 6 [old]) (mock-version 7 [keep])
+        ]
+        let image = "application/vnd.oci.image.manifest.v1+json"
+        let index = "application/vnd.oci.image.index.v1+json"
+        let platform = {mediaType: $image, digest: $versions.0.name, platform: {os: linux, architecture: amd64}}
+        let attestation = {mediaType: $image, digest: $versions.1.name, platform: {os: unknown, architecture: unknown}}
+        let children = {
+            ($versions.6.name): [$platform $attestation]
+            ($versions.5.name): [{mediaType: $index, digest: $versions.2.name}]
+            ($versions.2.name): [{mediaType: $image, digest: $versions.3.name}]
+        }
+        let inspect = {|digest|
+            {schemaVersion: 2, mediaType: $index, manifests: ($children | get $digest)}
+        }
+        let delete = {|path, id| {ok: ($id == 5), error: $"expected only orphan 5, got ($id)"} }
+        let r = (purge-service-core svc (mock-list-ok $versions) [keep] false 1 false false false $delete --inspect $inspect)
+        if not $r.ok or $r.deleted != 1 { error make {msg: "expected only orphan 5 to use the budget"} }
+        true
+    } $verbose
+}
+
+export def test-core-incomplete-index [verbose: bool] {
+    run-test "core: malformed metadata or incomplete index blocks even partial-success cleanup" {
+        let parent = (mock-version 2 [keep])
+        let inspect = {|digest| {schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: [{}]} }
+        for version in [$parent ($parent | update metadata []) ($parent | update metadata.container [])] {
+            let versions = (mock-list-ok [(mock-version 1 []) $version])
+            let r = (purge-service-core svc $versions [keep] false 0 false false true (delete-fn-ok) --inspect $inspect)
+            if $r.ok or $r.planned != 0 or $r.attempted != 0 { error make {msg: "expected failure before planning"} }
+        }
+        true
+    } $verbose
+}
+
 export def test-core-live-delete-success [verbose: bool] {
     run-test "core: live delete success -> ok, all deleted, charged=attempted" {
         let versions = [(mock-version 1 []) (mock-version 2 [])]

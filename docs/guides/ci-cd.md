@@ -90,11 +90,16 @@ state.
 Safety and fault tolerance:
 
 - Manual workflow defaults to `dry_run=true`.
+- GHCR can list platform images and attestations as untagged. Before
+  applying the budget, both workflows use Docker Buildx to inspect every
+  tagged digest and any nested indexes. They keep all referenced children,
+  including those of stale tags, until a later run finds them unreferenced.
+  An incomplete listing or unreadable manifest blocks cleanup for that service.
 - Use `--max-deletes` (and the workflow input `max_deletes`) to cap
   deletions. This is a global budget across all services in the run.
-- If a service's SSOT desired tag set is empty, the purge deletes only
-  untagged versions by default. Use `--force` with `--service` and
-  `--dry-run=false` to allow a full wipe for that single service.
+- If a service's SSOT desired tag set is empty, only unreferenced untagged
+  versions are eligible by default. In this case, `--force` with `--service`
+  and `--dry-run=false` bypasses child protection for a full service wipe.
 - If the token cannot delete package versions (permission denied), the purge
   step should warn and skip instead of failing the build.
 

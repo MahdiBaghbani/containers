@@ -265,6 +265,10 @@ artifacts for dependency reuse.
 candidates but charges `0` against the live delete budget. Permission-denied
 version lists are soft-skipped and named explicitly in the final summary.
 
+Ordinary purges (including dry runs) require Docker Buildx to inspect tagged
+digests. [GHCR retention](../guides/ci-cd.md#ghcr-package-retention-ssot-purge)
+protects platform images and attestations before applying the deletion budget.
+
 `--max-deletes` defaults differ by entrypoint on purpose. The public CLI
 default is `0`, which means unlimited unless you pass a bound explicitly.
 Bundled workflows keep bounded defaults instead: `build-push.yml` runs
